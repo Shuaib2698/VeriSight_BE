@@ -1,43 +1,46 @@
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-import torch
-from torchvision import models, transforms
 from PIL import Image
 import io
-import json
+import requests
+import base64
 from serpapi import GoogleSearch
+
+# NEW: Import Hugging Face Pipeline
+from transformers import pipeline
 
 app = FastAPI()
 
-# Allow frontend to communicate with backend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], # In production, restrict this to your Next.js URL
+    allow_origins=["*"], 
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# 1. Load the Model
-device = torch.device("cpu")
-model = models.efficientnet_b0(pretrained=False)
-model.classifier[1] = torch.nn.Linear(model.classifier[1].in_features, 2)
-model.load_state_dict(torch.load('verisight_model.pth', map_location=device))
-model.eval()
+# 1. Load the Enterprise Foundation Model
+print("Downloading and loading high-res AI detection model...")
+# This will download the model weights (approx 340MB) the very first time you run it
+ai_detector = pipeline("image-classification", model="Organika/sdxl-detector")
+print("Model loaded successfully!")
 
-transform = transforms.Compose([
-    transforms.Resize((224, 224)),
-    transforms.ToTensor(),
-    transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
-])
+# 2. FREE Image Hosting Function (ImgBB)
+def upload_image_for_free(image_bytes: bytes) -> str:
+    IMGBB_API_KEY = "b5575b2cfcdc9b7d3444814de040cb7f"
+    url = "https://api.imgbb.com/1/upload"
+    encoded_image = base64.b64encode(image_bytes).decode("utf-8")
+    payload = {
+        "key": IMGBB_API_KEY,
+        "image": encoded_image,
+        "expiration": 600
+    }
+    response = requests.post(url, data=payload)
+    return response.json()["data"]["url"]
 
-classes = ['REAL', 'FAKE']
-
-# 2. SerpApi Google Lens Function
+# 3. SerpApi Google Lens Function
 def reverse_image_search(image_url: str):
-    # Note: SerpApi Lens requires a public URL. In a full production app, 
-    # you would temporarily upload the user's file to a cloud bucket (like AWS S3) first.
     params = {
-      "api_key": "YOUR_SERPAPI_KEY", # Get this from serpapi.com
+      "api_key": "f1e4ed21e1c326d4a52ab5b3e512370801d92fbf8a8cc21f15193f4c016dbc8b",
       "engine": "google_lens",
       "url": image_url 
     }
@@ -46,7 +49,6 @@ def reverse_image_search(image_url: str):
     
     matches = []
     if "visual_matches" in results:
-        # Extract the top 3 matches
         for match in results["visual_matches"][:3]:
             matches.append({
                 "title": match.get("title"),
@@ -55,22 +57,26 @@ def reverse_image_search(image_url: str):
             })
     return matches
 
-# 3. The API Endpoint
+# 4. The API Endpoint
 @app.post("/analyze-image")
 async def analyze_image(file: UploadFile = File(...)):
-    # Read the uploaded image
     image_bytes = await file.read()
     image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
     
-    # Process through the AI model
-    input_tensor = transform(image).unsqueeze(0)
-    with torch.no_grad():
-        outputs = model(input_tensor)
-        probabilities = torch.nn.functional.softmax(outputs[0], dim=0)
-        confidence, predicted_idx = torch.max(probabilities, 0)
+    # Process through the Hugging Face ViT model
+    predictions = ai_detector(image)
     
-    result = classes[predicted_idx]
-    confidence_score = confidence.item() * 100
+    # The pipeline returns a list sorted by confidence. We grab the top result.
+    top_prediction = predictions[0]
+    raw_label = top_prediction['label'].lower()
+    
+    # Translate the model's specific label into our UI's FAKE/REAL standard
+    if raw_label in ['artificial', 'fake', 'ai-generated', 'generated']:
+        result = 'FAKE'
+    else:
+        result = 'REAL'
+        
+    confidence_score = top_prediction['score'] * 100
     
     response_data = {
         "status": "success",
@@ -79,14 +85,13 @@ async def analyze_image(file: UploadFile = File(...)):
         "matches": []
     }
     
-    # If fake, trigger reverse search (using a placeholder URL for local dev)
+    # Trigger reverse search if FAKE
     if result == 'FAKE':
-        # Replace with logic to upload to a bucket and get a public URL
-        demo_url = "https://i.imgur.com/HBrB8p0.jpeg" 
         try:
-            matches = reverse_image_search(demo_url)
+            public_url = upload_image_for_free(image_bytes)
+            matches = reverse_image_search(public_url)
             response_data["matches"] = matches
         except Exception as e:
-            print("SerpApi Error:", e)
+            print("Reverse Search Error:", e)
 
     return response_data
